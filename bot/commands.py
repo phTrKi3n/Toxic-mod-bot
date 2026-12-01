@@ -15,9 +15,22 @@ from sqlalchemy.orm import Session
 
 if TYPE_CHECKING:
     import discord
+else:
+    try:
+        import discord
+    except ImportError:
+        discord = None
 from bot import rbac
-from bot.actions import INFERENCE_URL, sync_discord_context
-from db.models import Appeal, HardCase, Message, ModerationAction, Server, User
+from bot.actions import INFERENCE_URL, get_message_channel_id, sync_discord_context
+from db.models import (
+    Appeal,
+    Classification,
+    HardCase,
+    Message,
+    ModerationAction,
+    Server,
+    User,
+)
 
 logger = logging.getLogger("bot.commands")
 
@@ -175,8 +188,8 @@ async def _handle_queue(message: discord.Message) -> None:
     try:
         engine = rbac._engine(database_url)
         with Session(engine) as session:
-            stmt = (
-                select(HardCase)
+            hc_rows = session.execute(
+                select(HardCase, Message)
                 .join(Message, HardCase.message_id == Message.message_id)
                 .join(Server, Message.server_id == Server.server_id)
                 .where(
@@ -184,25 +197,211 @@ async def _handle_queue(message: discord.Message) -> None:
                     Server.guild_id == str(message.guild.id),
                     Server.is_active.is_(True),
                 )
-            )
-            hard_cases = session.scalars(stmt).all()
-            if not hard_cases:
+            ).all()
+            appeal_rows = session.execute(
+                select(Appeal, Message)
+                .join(Message, Appeal.message_id == Message.message_id)
+                .join(Server, Message.server_id == Server.server_id)
+                .where(
+                    Appeal.status == "pending",
+                    Server.guild_id == str(message.guild.id),
+                    Server.is_active.is_(True),
+                )
+            ).all()
+
+            if not hc_rows and not appeal_rows:
                 await message.channel.send(
                     "Hàng đợi rỗng, không có trường hợp nghi vấn nào."
                 )
                 return
 
-            lines = ["**Danh sách hàng đợi HardCase (pending):**"]
-            for hc in hard_cases:
-                lines.append(
-                    f"- ID: {hc.hardcase_id} | Message ID: {hc.message_id} | Score: {hc.original_score:.2f}"
-                )
+            lines = []
+            if hc_rows:
+                lines.append("**Danh sách hàng đợi HardCase (pending):**")
+                for hc, msg_row in hc_rows:
+                    snippet = (msg_row.content or "").replace("\n", " ")[:60]
+                    lines.append(
+                        f"- ID: {hc.hardcase_id} | Message ID: {hc.message_id} | Score: {hc.original_score:.2f} | Nội dung: `{snippet}`"
+                    )
+            if appeal_rows:
+                lines.append("**Danh sách khiếu nại Appeal (pending):**")
+                for ap, msg_row in appeal_rows:
+                    snippet = (msg_row.content or "").replace("\n", " ")[:60]
+                    reason = (ap.reason or "").replace("\n", " ")[:60]
+                    lines.append(
+                        f"- Appeal #{ap.appeal_id} | Message ID: {ap.message_id} | Lý do: `{reason}` | Nội dung: `{snippet}`"
+                    )
             await _send_private_or_channel(message, "\n".join(lines))
     except Exception:
         logger.error("Command /queue failed", exc_info=True)
         await message.channel.send(
             "Đã xảy ra lỗi hệ thống khi xử lý lệnh. Vui lòng thử lại sau."
         )
+
+
+async def _find_discord_message_in_guild(message, target_message_id: int):
+    """Locate a Discord message across the cached source channel, invoking channel, or guild channels."""
+    candidates = []
+    guild = getattr(message, "guild", None)
+    cached_cid = get_message_channel_id(target_message_id)
+    if guild is not None and cached_cid is not None:
+        get_ch = getattr(guild, "get_channel", None)
+        get_th = getattr(guild, "get_thread", None)
+        ch = get_ch(cached_cid) if callable(get_ch) else None
+        if ch is None and callable(get_th):
+            ch = get_th(cached_cid)
+        if ch is not None:
+            candidates.append(ch)
+
+    if getattr(message, "channel", None) is not None:
+        candidates.append(message.channel)
+
+    if guild is not None:
+        candidates.extend(getattr(guild, "text_channels", ()) or ())
+        candidates.extend(getattr(guild, "threads", ()) or ())
+
+    seen = set()
+    for ch in candidates:
+        key = getattr(ch, "id", None) or id(ch)
+        if key in seen:
+            continue
+        seen.add(key)
+        fetch_msg = getattr(ch, "fetch_message", None)
+        if not callable(fetch_msg):
+            continue
+        try:
+            discord_msg = await fetch_msg(target_message_id)
+            if discord_msg is not None:
+                return discord_msg
+        except Exception as err:
+            if type(err).__name__ == "Forbidden":
+                logger.warning(
+                    f"Missing permission to fetch message {target_message_id} in channel {key}"
+                )
+    return None
+
+
+def _get_public_target_channel(message, target_message_id: int):
+    guild = getattr(message, "guild", None)
+    cached_cid = get_message_channel_id(target_message_id)
+    if guild is not None and cached_cid is not None:
+        get_ch = getattr(guild, "get_channel", None)
+        get_th = getattr(guild, "get_thread", None)
+        ch = get_ch(cached_cid) if callable(get_ch) else None
+        if ch is None and callable(get_th):
+            ch = get_th(cached_cid)
+        if ch is not None:
+            return ch
+
+    invoking = getattr(message, "channel", None)
+    if (
+        isinstance(invoking, _InteractionChannelAdapter)
+        and invoking._raw_channel is not None
+    ):
+        return invoking._raw_channel
+    return invoking
+
+
+async def _notify_appeal_author(message, author_user: User | None, text: str) -> None:
+    if author_user is None:
+        return
+    guild = getattr(message, "guild", None)
+    if guild is None:
+        return
+    try:
+        uid = int(author_user.discord_id)
+    except (TypeError, ValueError):
+        return
+    member = None
+    get_member = getattr(guild, "get_member", None)
+    if callable(get_member):
+        member = get_member(uid)
+    if member is None:
+        fetch_member = getattr(guild, "fetch_member", None)
+        if callable(fetch_member):
+            try:
+                member = await fetch_member(uid)
+            except Exception:
+                member = None
+    send_dm = getattr(member, "send", None)
+    if callable(send_dm):
+        try:
+            await send_dm(text)
+        except Exception:
+            pass
+
+
+async def _repost_restored_message(
+    message, target_msg: Message, author_user: User | None
+) -> bool:
+    """Repost a deleted message's original content in a safe bot Embed and DM its author."""
+    public_ch = _get_public_target_channel(message, target_msg.message_id)
+    author_label = (
+        author_user.username if author_user else f"User #{target_msg.user_id}"
+    )
+    reposted = False
+    send_fn = getattr(public_ch, "send", None)
+    if callable(send_fn):
+        try:
+            if discord is not None and hasattr(discord, "Embed"):
+                embed = discord.Embed(
+                    title="🔄 Tin nhắn đã được khôi phục sau khiếu nại",
+                    description=(target_msg.content or "")[:4000],
+                    color=discord.Color.green(),
+                )
+                embed.set_footer(
+                    text=f"Tác giả: {author_label} • Tin nhắn gốc #{target_msg.message_id}"
+                )
+                author_mention = (
+                    f"<@{author_user.discord_id}>" if author_user else author_label
+                )
+                await send_fn(
+                    content=f"Tin nhắn của {author_mention} đã được duyệt khôi phục:",
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                await send_fn(
+                    f"🔄 Khôi phục tin nhắn của {author_label}: {target_msg.content}"
+                )
+            reposted = True
+        except Exception:
+            logger.warning(
+                f"Could not repost restored message #{target_msg.message_id}",
+                exc_info=True,
+            )
+
+    await _notify_appeal_author(
+        message,
+        author_user,
+        f"✅ Khiếu nại cho tin nhắn #{target_msg.message_id} của bạn đã được chấp nhận và khôi phục.",
+    )
+    return reposted
+
+
+def _mark_hardcase_not_toxic(
+    session: Session, target_message_id: int, reviewer_user_id: int | None
+) -> None:
+    hc = session.scalar(
+        select(HardCase).where(HardCase.message_id == target_message_id)
+    )
+    if hc is not None:
+        hc.corrected_label = "not_toxic"
+        hc.labeled_by = reviewer_user_id
+        hc.status = "labeled"
+        return
+    cls = session.scalar(
+        select(Classification).where(Classification.message_id == target_message_id)
+    )
+    session.add(
+        HardCase(
+            message_id=target_message_id,
+            original_score=cls.score if cls is not None else 0.90,
+            corrected_label="not_toxic",
+            labeled_by=reviewer_user_id,
+            status="labeled",
+        )
+    )
 
 
 async def _handle_resolve(message: discord.Message) -> None:
@@ -248,6 +447,26 @@ async def _handle_resolve(message: discord.Message) -> None:
                 await message.channel.send("Không tìm thấy tin nhắn thuộc server này.")
                 return
 
+            author_user = session.get(User, target_msg.user_id)
+            was_deleted = (
+                session.scalar(
+                    select(ModerationAction).where(
+                        ModerationAction.message_id == target_message_id,
+                        ModerationAction.action_type == "delete",
+                    )
+                )
+                is not None
+            )
+            already_restored = (
+                session.scalar(
+                    select(ModerationAction).where(
+                        ModerationAction.message_id == target_message_id,
+                        ModerationAction.action_type == "restore",
+                    )
+                )
+                is not None
+            )
+
             if action in ("approve", "reject"):
                 appeal = session.scalar(
                     select(Appeal).where(Appeal.message_id == target_message_id)
@@ -272,7 +491,18 @@ async def _handle_resolve(message: discord.Message) -> None:
                             decided_at=datetime.utcnow(),
                         )
                     )
+                    _mark_hardcase_not_toxic(session, target_message_id, user_id)
+
                 session.commit()
+                if action == "approve" and was_deleted and not already_restored:
+                    await _repost_restored_message(message, target_msg, author_user)
+                elif action == "reject":
+                    await _notify_appeal_author(
+                        message,
+                        author_user,
+                        f"Khiếu nại cho tin nhắn #{target_message_id} của bạn đã bị từ chối.",
+                    )
+
                 await message.channel.send(
                     f"Đã cập nhật Appeal cho tin nhắn #{target_message_id} thành {new_status}."
                 )
@@ -299,13 +529,25 @@ async def _handle_resolve(message: discord.Message) -> None:
                     hc.labeled_by = user_id
                     hc.status = "labeled"
 
+                if action == "restore":
+                    pending_appeal = session.scalar(
+                        select(Appeal).where(
+                            Appeal.message_id == target_message_id,
+                            Appeal.status == "pending",
+                        )
+                    )
+                    if pending_appeal is not None:
+                        pending_appeal.status = "approved"
+                        pending_appeal.resolved_by = user_id
+                        pending_appeal.resolved_at = datetime.utcnow()
+
                 if action == "delete":
-                    fetch_msg = getattr(message.channel, "fetch_message", None)
-                    if callable(fetch_msg):
+                    discord_msg = await _find_discord_message_in_guild(
+                        message, target_message_id
+                    )
+                    if discord_msg is not None:
                         try:
-                            discord_msg = await fetch_msg(target_message_id)
-                            if discord_msg is not None:
-                                await discord_msg.delete()
+                            await discord_msg.delete()
                         except Exception as del_err:
                             if type(del_err).__name__ == "Forbidden":
                                 logger.warning(
@@ -313,6 +555,9 @@ async def _handle_resolve(message: discord.Message) -> None:
                                 )
 
                 session.commit()
+                if action == "restore" and was_deleted and not already_restored:
+                    await _repost_restored_message(message, target_msg, author_user)
+
                 await message.channel.send(
                     f"Đã ghi nhận ModerationAction '{action}' cho tin nhắn #{target_message_id}."
                 )

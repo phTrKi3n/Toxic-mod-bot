@@ -3,7 +3,7 @@ import datetime
 import logging
 import os
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 
 import aiohttp
 import discord
@@ -34,6 +34,32 @@ _raw_url = os.getenv(
 INFERENCE_URL = _raw_url if _raw_url.endswith("/classify") else f"{_raw_url}/classify"
 
 _user_rate_windows: dict[str, deque[float]] = defaultdict(deque)
+_message_channels: OrderedDict[int, int] = OrderedDict()
+_MAX_CACHED_MESSAGE_CHANNELS = 10000
+
+
+def record_message_channel(message_id: int | None, channel_id: int | None) -> None:
+    """Cache Discord message_id -> channel_id for cross-channel /resolve operations."""
+    if message_id is None or channel_id is None:
+        return
+    try:
+        mid = int(message_id)
+        cid = int(channel_id)
+    except (TypeError, ValueError):
+        return
+    _message_channels[mid] = cid
+    _message_channels.move_to_end(mid)
+    while len(_message_channels) > _MAX_CACHED_MESSAGE_CHANNELS:
+        _message_channels.popitem(last=False)
+
+
+def get_message_channel_id(message_id: int | None) -> int | None:
+    if message_id is None:
+        return None
+    try:
+        return _message_channels.get(int(message_id))
+    except (TypeError, ValueError):
+        return None
 
 
 def check_user_rate_limit(
@@ -124,6 +150,9 @@ def _ensure_message_and_model(
 ) -> tuple[int, int]:
     msg_id = int(getattr(message, "id", 123456789))
     msg_content = getattr(message, "content", "") or ""
+    record_message_channel(
+        msg_id, getattr(getattr(message, "channel", None), "id", None)
+    )
     srv, usr = sync_discord_context(message, db)
 
     if srv is None:
@@ -344,6 +373,11 @@ def _open_db_session() -> Session | None:
 
 
 async def classify_and_act(message: discord.Message) -> None:
+    record_message_channel(
+        getattr(message, "id", None),
+        getattr(getattr(message, "channel", None), "id", None),
+    )
+
     class DefaultServerConfig:
         threshold_low = float(os.getenv("THRESHOLD_LOW", "0.30"))
         threshold_high = float(os.getenv("THRESHOLD_HIGH", "0.90"))

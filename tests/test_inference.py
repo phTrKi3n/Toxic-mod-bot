@@ -196,6 +196,8 @@ def test_real_huggingface_xlmr_bilingual_classification(mem_db):
     assert real_mgr.predict("Đồ ngu, cút khỏi server đi thứ rác rưởi") >= 0.90
     assert real_mgr.predict("Đ.ồ n.g.u, cút đi thứ rác rưởi") >= 0.90
     assert real_mgr.predict("Mày nói chuyện nghe ngứa đít vl") >= 0.90
+    assert real_mgr.predict("cc") >= 0.90
+    assert real_mgr.predict("đm") >= 0.90
     assert real_mgr.predict("You are a fucking idiot, shut up and get lost!") >= 0.90
     assert real_mgr.predict("Bro nói chuyện toxic vl, đúng là stupid idiot") >= 0.90
 

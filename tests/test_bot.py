@@ -194,3 +194,118 @@ async def test_slash_command_adapter_runs_config(db_url):
         srv = session.scalar(select(Server).where(Server.guild_id == "100"))
         assert srv is not None
         assert abs(srv.threshold_high - 0.85) < 1e-6
+
+
+@pytest.mark.asyncio
+async def test_resolve_delete_works_across_channels(db_url):
+    """Admin in #chung can delete a message posted in #len-ke-hoach-phien."""
+    target_discord_msg = SimpleNamespace(id=501, delete=AsyncMock())
+
+    async def _fetch_other(mid):
+        return target_discord_msg if mid == 501 else None
+
+    async def _fetch_missing(mid):
+        return None
+
+    other_channel = SimpleNamespace(
+        id=2002, fetch_message=AsyncMock(side_effect=_fetch_other)
+    )
+    chung_channel = SimpleNamespace(
+        id=2001, send=AsyncMock(), fetch_message=AsyncMock(side_effect=_fetch_missing)
+    )
+    msg = SimpleNamespace(
+        content="/resolve 501 delete",
+        guild=SimpleNamespace(
+            id="100",
+            name="Test Guild",
+            text_channels=[chung_channel, other_channel],
+            threads=[],
+        ),
+        author=SimpleNamespace(
+            id="40",
+            name="admin_user",
+            bot=False,
+            roles=[SimpleNamespace(name="admin")],
+            send=AsyncMock(),
+        ),
+        channel=chung_channel,
+    )
+
+    await commands.handle_command(msg)
+    target_discord_msg.delete.assert_awaited_once()
+    assert "delete" in chung_channel.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_approve_then_restore_reposts_once_and_queue_lists_appeals(db_url):
+    """Approving an appeal on a deleted message reposts it once in public channel and marks HardCase not_toxic."""
+    member_dm = SimpleNamespace(send=AsyncMock())
+    public_channel = SimpleNamespace(id=3001, send=AsyncMock())
+
+    # 1. Seed a deleted action + pending appeal for message 502
+    engine = create_engine(db_url)
+    with Session(engine) as session:
+        session.add(
+            ModerationAction(message_id=502, action_type="delete", decided_by=None)
+        )
+        session.add(
+            Appeal(message_id=502, user_id=1, reason="Em nói đùa", status="pending")
+        )
+        session.commit()
+
+    # 2. Mod runs /queue and verifies pending appeal appears alongside HardCase
+    queue_msg = SimpleNamespace(
+        content="/queue",
+        guild=SimpleNamespace(id="100", name="Test Guild"),
+        author=SimpleNamespace(
+            id="20",
+            name="mod_user",
+            bot=False,
+            roles=[SimpleNamespace(name="mod")],
+            send=AsyncMock(),
+        ),
+        channel=SimpleNamespace(send=AsyncMock()),
+    )
+    await commands.handle_command(queue_msg)
+    dm_queue = queue_msg.author.send.await_args.args[0]
+    assert "HardCase" in dm_queue
+    assert "Appeal" in dm_queue
+    assert "502" in dm_queue
+
+    # 3. Admin approves appeal via /resolve 502 approve
+    approve_msg = SimpleNamespace(
+        content="/resolve 502 approve",
+        guild=SimpleNamespace(
+            id="100",
+            name="Test Guild",
+            get_member=lambda uid: member_dm if str(uid) == "10" else None,
+        ),
+        author=SimpleNamespace(
+            id="40",
+            name="admin_user",
+            bot=False,
+            roles=[SimpleNamespace(name="admin")],
+            send=AsyncMock(),
+        ),
+        channel=public_channel,
+    )
+    await commands.handle_command(approve_msg)
+    assert public_channel.send.await_count == 2  # 1 restore embed + 1 confirmation
+    member_dm.send.assert_awaited_once()
+
+    # 4. Calling /resolve 502 restore afterwards does NOT duplicate the repost embed
+    public_channel.send.reset_mock()
+    restore_msg = SimpleNamespace(
+        content="/resolve 502 restore",
+        guild=approve_msg.guild,
+        author=approve_msg.author,
+        channel=public_channel,
+    )
+    await commands.handle_command(restore_msg)
+    assert public_channel.send.await_count == 1
+
+    with Session(engine) as session:
+        hc = session.scalar(select(HardCase).where(HardCase.message_id == 502))
+        assert hc is not None
+        assert hc.corrected_label == "not_toxic"
+        assert hc.status == "labeled"

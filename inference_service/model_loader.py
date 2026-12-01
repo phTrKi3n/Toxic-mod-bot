@@ -269,8 +269,8 @@ class ModelManager:
             if is_vietnamese_or_mixed(normalized):
                 vi_score = self._score_from_bundle(self._vi_bundle, normalized)
                 en_score = self._score_from_bundle(self._en_bundle, normalized)
-                # Combine ViHSD XLM-R and multilingual XLM-R for code-switched/mixed chat
-                return round(max(vi_score, 0.85 * en_score), 4)
+                # Combine ViHSD XLM-R and multilingual XLM-R without attenuating short profanity
+                return round(max(vi_score, en_score), 4)
             return round(self._score_from_bundle(self._en_bundle, normalized), 4)
 
         result = self.pipeline(normalized)
