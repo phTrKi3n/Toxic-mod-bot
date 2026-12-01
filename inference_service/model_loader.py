@@ -1,87 +1,29 @@
 import logging
 import os
-import random
-import re
 import time
-import unicodedata
 from typing import Optional, Tuple
 
 import torch
 from sqlalchemy.orm import Session
 
 from db.models import ModelVersion
+from inference_service.lexicon import (
+    _VI_CHARS,
+    _VI_SLANG_MAP,
+    _VI_WORDS,
+    has_english_toxic_cue,
+    has_severe_profanity,
+    has_vi_diacritics,
+    is_likely_vietnamese_sentence,
+    is_vietnamese_or_mixed,
+    preprocess_text,
+    score_mock_text,
+)
 
 logger = logging.getLogger("inference.model_loader")
 
 DEFAULT_VI_MODEL = "thong7d/vihsd-xlmr-base-hate-speech"
 DEFAULT_EN_MODEL = "EIStakovskii/xlm_roberta_base_multilingual_toxicity_classifier_plus"
-
-_VI_CHARS = set("àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ")
-_VI_SLANG_MAP = {
-    "đm": "địt mẹ",
-    "dm": "địt mẹ",
-    "đkm": "địt con mẹ",
-    "dkm": "địt con mẹ",
-    "vcl": "vãi cả lồn",
-    "vl": "vãi lồn",
-    "vãi": "vãi",
-    "cc": "con cặc",
-    "cl": "cái lồn",
-}
-_VI_WORDS = {
-    "mày",
-    "tao",
-    "thằng",
-    "đồ",
-    "ngu",
-    "cút",
-    "chó",
-    "lợn",
-    "rác",
-    "chửi",
-    "xấu",
-    "nhảm",
-    "tào",
-    "bạn",
-    "mình",
-    "không",
-    "được",
-    "chào",
-    "tốt",
-}
-
-
-def preprocess_text(text: str) -> str:
-    """UC13: Normalize Unicode, strip evasion separators between letters, expand common teencode."""
-    if not text:
-        return ""
-    cleaned = unicodedata.normalize("NFC", text[:4000])
-    # Remove zero-width characters
-    cleaned = re.sub(r"[\u200b-\u200f\ufeff]", "", cleaned)
-    # Collapse obfuscated dots/dashes/underscores placed between word characters (e.g., Đ.ồ n.g.u -> Đồ ngu)
-    prev = None
-    while prev != cleaned:
-        prev = cleaned
-        cleaned = re.sub(r"(?<=\w)[\.\-_∗*]+(?=\w)", "", cleaned, flags=re.UNICODE)
-    # Collapse spaced single-letter evasion when 4+ single letters appear in a row (e.g., "n g u v l")
-    cleaned = re.sub(
-        r"\b(?:[a-zA-ZÀ-ỹ]\s+){3,}[a-zA-ZÀ-ỹ]\b",
-        lambda m: m.group(0).replace(" ", ""),
-        cleaned,
-    )
-    # Expand standalone Vietnamese vulgar abbreviations so the model sees full semantics
-    tokens = cleaned.split()
-    expanded = [_VI_SLANG_MAP.get(tok.lower(), tok) for tok in tokens]
-    cleaned = " ".join(expanded)
-    return re.sub(r"\s+", " ", cleaned).strip()
-
-
-def is_vietnamese_or_mixed(text: str) -> bool:
-    lower = text.lower()
-    if any(ch in _VI_CHARS for ch in lower):
-        return True
-    words = set(re.findall(r"\w+", lower))
-    return bool(words & (_VI_WORDS | set(_VI_SLANG_MAP.keys())))
 
 
 class ModelManager:
@@ -205,73 +147,28 @@ class ModelManager:
         normalized = preprocess_text(text)
 
         if self.use_mock or self.pipeline in (None, "mock_xlm_roberta_pipeline"):
-            text_lower = normalized.lower()
-            toxic_keywords = [
-                "toxic",
-                "chửi",
-                "xấu",
-                "rác",
-                "ngu",
-                "đồ ngu",
-                "cút",
-                "khốn nạn",
-                "vô học",
-                "mất dạy",
-                "địt",
-                "lồn",
-                "cặc",
-                "óc chó",
-                "idiot",
-                "stupid",
-                "hate you",
-                "moron",
-                "trash",
-                "fuck",
-                "bastard",
-                "scum",
-                "loser",
-            ]
-            suspicious_keywords = [
-                "suspicious",
-                "nghi_ngov",
-                "nghi vấn",
-                "kém",
-                "vớ vẩn",
-                "nhảm",
-                "tào lao",
-                "spam",
-                "annoying",
-                "weird",
-            ]
-            clean_keywords = [
-                "clean",
-                "chào",
-                "tốt",
-                "cảm ơn",
-                "sai bét",
-                "không đồng ý",
-                "hello",
-                "thanks",
-                "thank you",
-                "makes no sense",
-                "disagree",
-            ]
-            if any(k in text_lower for k in toxic_keywords):
-                return 0.95
-            elif any(k in text_lower for k in suspicious_keywords):
-                return 0.60
-            elif any(k in text_lower for k in clean_keywords):
-                return 0.05
-            else:
-                return round(random.uniform(0.01, 0.25), 4)
+            return score_mock_text(normalized)
 
         if self._vi_bundle is not None and self._en_bundle is not None:
             if is_vietnamese_or_mixed(normalized):
                 vi_score = self._score_from_bundle(self._vi_bundle, normalized)
-                en_score = self._score_from_bundle(self._en_bundle, normalized)
-                # Combine ViHSD XLM-R and multilingual XLM-R without attenuating short profanity
-                return round(max(vi_score, en_score), 4)
-            return round(self._score_from_bundle(self._en_bundle, normalized), 4)
+                if (
+                    is_likely_vietnamese_sentence(normalized)
+                    and vi_score < 0.05
+                    and not has_english_toxic_cue(normalized)
+                    and not has_severe_profanity(normalized)
+                ):
+                    score = vi_score
+                else:
+                    en_score = self._score_from_bundle(self._en_bundle, normalized)
+                    # Combine ViHSD XLM-R and multilingual XLM-R without attenuating short profanity
+                    score = max(vi_score, en_score)
+            else:
+                score = self._score_from_bundle(self._en_bundle, normalized)
+
+            if has_severe_profanity(normalized):
+                score = max(score, 0.95)
+            return round(score, 4)
 
         result = self.pipeline(normalized)
         score = result[0]["score"]
