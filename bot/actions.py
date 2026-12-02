@@ -423,11 +423,13 @@ async def _delete_and_warn(message: discord.Message, score: float) -> None:
 
 
 async def _flag_for_review(message: discord.Message, score: float) -> None:
+    msg_id = getattr(message, "id", None)
     author = getattr(message, "author", None)
     try:
         if author and hasattr(author, "send") and callable(author.send):
+            id_part = f" (#{msg_id})" if msg_id is not None else ""
             await author.send(
-                f"Tin nhắn của bạn đang được chuyển đến đội ngũ kiểm duyệt để xem xét thêm (điểm: {score:.2f})."
+                f"Tin nhắn của bạn{id_part} đang được chuyển đến đội ngũ kiểm duyệt để xem xét thêm (điểm: {score:.2f})."
             )
     except Exception:
         pass

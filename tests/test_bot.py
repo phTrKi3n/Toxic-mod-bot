@@ -309,3 +309,48 @@ async def test_approve_then_restore_reposts_once_and_queue_lists_appeals(db_url)
         assert hc is not None
         assert hc.corrected_label == "not_toxic"
         assert hc.status == "labeled"
+
+
+@pytest.mark.asyncio
+async def test_resolve_delete_notifies_author_via_dm_and_flag_includes_id(db_url):
+    """Manual /resolve delete must DM author with message ID and /appeal command; flag DM includes ID."""
+    from bot.actions import _flag_for_review
+
+    member_dm = SimpleNamespace(send=AsyncMock())
+    target_discord_msg = SimpleNamespace(id=501, delete=AsyncMock())
+    flagged_msg = SimpleNamespace(id=1003, author=SimpleNamespace(send=AsyncMock()))
+
+    await _flag_for_review(flagged_msg, 0.58)
+    flagged_msg.author.send.assert_awaited_once()
+    assert "(#1003)" in flagged_msg.author.send.await_args.args[0]
+
+    channel = SimpleNamespace(
+        id=2001,
+        send=AsyncMock(),
+        fetch_message=AsyncMock(return_value=target_discord_msg),
+    )
+    msg = SimpleNamespace(
+        content="/resolve 501 delete",
+        guild=SimpleNamespace(
+            id="100",
+            name="Test Guild",
+            text_channels=[channel],
+            threads=[],
+            get_member=lambda uid: member_dm if str(uid) == "10" else None,
+        ),
+        author=SimpleNamespace(
+            id="40",
+            name="admin_user",
+            bot=False,
+            roles=[SimpleNamespace(name="admin")],
+            send=AsyncMock(),
+        ),
+        channel=channel,
+    )
+
+    await commands.handle_command(msg)
+    target_discord_msg.delete.assert_awaited_once()
+    member_dm.send.assert_awaited_once()
+    dm_text = member_dm.send.await_args.args[0]
+    assert "#501" in dm_text
+    assert "/appeal 501" in dm_text

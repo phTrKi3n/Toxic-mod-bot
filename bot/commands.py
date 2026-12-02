@@ -557,6 +557,13 @@ async def _handle_resolve(message: discord.Message) -> None:
                 session.commit()
                 if action == "restore" and was_deleted and not already_restored:
                     await _repost_restored_message(message, target_msg, author_user)
+                elif action == "delete" and not was_deleted:
+                    await _notify_appeal_author(
+                        message,
+                        author_user,
+                        f"⚠️ Tin nhắn của bạn (#{target_message_id}) đã bị xóa sau khi đội ngũ kiểm duyệt xem xét. "
+                        f"Bạn có thể khiếu nại bằng lệnh `/appeal {target_message_id} <lý do>`.",
+                    )
 
                 await message.channel.send(
                     f"Đã ghi nhận ModerationAction '{action}' cho tin nhắn #{target_message_id}."
