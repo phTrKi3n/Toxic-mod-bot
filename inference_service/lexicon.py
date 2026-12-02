@@ -676,24 +676,31 @@ def _expand_token(tok: str) -> str:
 
 
 def preprocess_text(text: str) -> str:
-    """UC13: Normalize Unicode, decode masked leetspeak, rejoin split/obfuscated tokens, and expand slang."""
+    """UC13: Normalize Unicode (NFKC), decode homoglyphs/leetspeak, rejoin split/obfuscated tokens, and expand slang."""
     if not text:
         return ""
-    cleaned = unicodedata.normalize("NFC", text[:4000])
+    # NFKC converts fancy fullwidth/mathematical fonts to canonical ASCII while preserving Vietnamese characters
+    cleaned = unicodedata.normalize("NFKC", text[:4000])
     # Strip invisible zero-width and soft-hyphen characters
     cleaned = re.sub(
         r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff\u00ad]", "", cleaned
     )
+    # Map common Cyrillic homoglyphs visually identical to Latin characters
+    cleaned = cleaned.translate(
+        str.maketrans("аеіосухркАЕІОСУХРК", "aeiocyxpkAEIOCYXPK")
+    )
+    # Expand offensive gesture emoji explicitly
+    cleaned = cleaned.replace("\U0001f595", " fuck ")
 
     # Decode symbol-masked/leetspeak profanity before collapsing punctuation separators
     for pattern, repl in _MASKED_LEET_MAP:
         cleaned = pattern.sub(repl, cleaned)
 
-    # Collapse obfuscated dots/dashes/underscores placed between word characters (e.g., Đ.ồ n.g.u -> Đồ ngu)
+    # Collapse obfuscated dots/dashes/underscores/spoiler-pipes placed between word characters
     prev = None
     while prev != cleaned:
         prev = cleaned
-        cleaned = re.sub(r"(?<=\w)[\.\-_∗*~]+(?=\w)", "", cleaned, flags=re.UNICODE)
+        cleaned = re.sub(r"(?<=\w)[\.\-_∗*~|]+(?=\w)", "", cleaned, flags=re.UNICODE)
 
     # Rejoin targeted split slurs & 2-3 letter abbreviations (e.g., "nigg e", "f c k", "d m m", "c c")
     for pattern, repl in _SPLIT_EVASION_RULES:

@@ -145,6 +145,8 @@ class ModelManager:
             raise ValueError("Input text cannot be empty")
 
         normalized = preprocess_text(text)
+        if not normalized or not any(ch.isalpha() for ch in normalized):
+            return 0.01
 
         if self.use_mock or self.pipeline in (None, "mock_xlm_roberta_pipeline"):
             return score_mock_text(normalized)

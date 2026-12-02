@@ -134,6 +134,23 @@ async def on_message(message: discord.Message) -> None:
     await actions.classify_and_act(message)
 
 
+@client.event
+async def on_message_edit(before: discord.Message, after: discord.Message) -> None:
+    author = getattr(after, "author", None)
+    if author is not None and getattr(author, "bot", False):
+        return
+
+    after_content = getattr(after, "content", "") or ""
+    if not after_content.strip():
+        return
+    if getattr(before, "content", None) == after_content:
+        return
+    if after_content.startswith("/"):
+        return
+
+    await actions.classify_and_act(after)
+
+
 def run() -> None:
     init_db()
     token = os.getenv("DISCORD_BOT_TOKEN") or os.environ["DISCORD_TOKEN"]

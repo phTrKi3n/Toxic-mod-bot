@@ -33,6 +33,15 @@ from db.models import (
 )
 
 logger = logging.getLogger("bot.commands")
+_MAX_INT64 = (1 << 63) - 1
+
+
+def _parse_positive_id(raw: str) -> int | None:
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if 1 <= val <= _MAX_INT64 else None
 
 
 def has_role(message: discord.Message, allowed_roles: set[str]) -> bool:
@@ -102,13 +111,12 @@ async def _handle_appeal(message: discord.Message) -> None:
         await message.channel.send("Cú pháp: /appeal <message_id> <lý do>")
         return
 
-    try:
-        target_message_id = int(parts[1])
-    except ValueError:
+    target_message_id = _parse_positive_id(parts[1])
+    if target_message_id is None:
         await message.channel.send("message_id không hợp lệ.")
         return
 
-    reason = parts[2]
+    reason = parts[2].strip()[:1000]
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         await message.channel.send("Lỗi cấu hình CSDL.")
@@ -216,22 +224,42 @@ async def _handle_queue(message: discord.Message) -> None:
                 return
 
             lines = []
+            max_hc = 15
+            max_ap = 10
             if hc_rows:
-                lines.append("**Danh sách hàng đợi HardCase (pending):**")
-                for hc, msg_row in hc_rows:
+                lines.append(
+                    f"**Danh sách hàng đợi HardCase (pending, tổng {len(hc_rows)}):**"
+                )
+                for hc, msg_row in hc_rows[:max_hc]:
                     snippet = (msg_row.content or "").replace("\n", " ")[:60]
                     lines.append(
                         f"- ID: {hc.hardcase_id} | Message ID: {hc.message_id} | Score: {hc.original_score:.2f} | Nội dung: `{snippet}`"
                     )
+                if len(hc_rows) > max_hc:
+                    lines.append(
+                        f"... và {len(hc_rows) - max_hc} HardCase đang chờ khác."
+                    )
             if appeal_rows:
-                lines.append("**Danh sách khiếu nại Appeal (pending):**")
-                for ap, msg_row in appeal_rows:
+                lines.append(
+                    f"**Danh sách khiếu nại Appeal (pending, tổng {len(appeal_rows)}):**"
+                )
+                for ap, msg_row in appeal_rows[:max_ap]:
                     snippet = (msg_row.content or "").replace("\n", " ")[:60]
                     reason = (ap.reason or "").replace("\n", " ")[:60]
                     lines.append(
                         f"- Appeal #{ap.appeal_id} | Message ID: {ap.message_id} | Lý do: `{reason}` | Nội dung: `{snippet}`"
                     )
-            await _send_private_or_channel(message, "\n".join(lines))
+                if len(appeal_rows) > max_ap:
+                    lines.append(
+                        f"... và {len(appeal_rows) - max_ap} khiếu nại đang chờ khác."
+                    )
+            output = "\n".join(lines)
+            if len(output) > 1950:
+                output = (
+                    output[:1900].rstrip()
+                    + "\n... (đã rút gọn do giới hạn Discord 2000 ký tự)"
+                )
+            await _send_private_or_channel(message, output)
     except Exception:
         logger.error("Command /queue failed", exc_info=True)
         await message.channel.send(
@@ -416,9 +444,8 @@ async def _handle_resolve(message: discord.Message) -> None:
         )
         return
 
-    try:
-        target_message_id = int(parts[1])
-    except ValueError:
+    target_message_id = _parse_positive_id(parts[1])
+    if target_message_id is None:
         await message.channel.send("message_id không hợp lệ.")
         return
 
@@ -585,9 +612,8 @@ async def _handle_label(message: discord.Message) -> None:
         await message.channel.send("Cú pháp: /label <hardcase_id> <toxic|not_toxic>")
         return
 
-    try:
-        hardcase_id = int(parts[1])
-    except ValueError:
+    hardcase_id = _parse_positive_id(parts[1])
+    if hardcase_id is None:
         await message.channel.send("hardcase_id không hợp lệ.")
         return
 

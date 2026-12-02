@@ -191,6 +191,10 @@ def _ensure_message_and_model(
         )
         db.add(msg_row)
         db.flush()
+    else:
+        msg_row.content = msg_content
+        msg_row.language = _detect_language(msg_content)
+        db.flush()
 
     mv = db.get(ModelVersion, model_version_id)
     if mv is None:
@@ -218,6 +222,13 @@ async def classify_and_moderate(
 ):
     msg_id = getattr(message, "id", 123456789)
     msg_content = (getattr(message, "content", "") or "")[:MAX_MESSAGE_CHARS]
+    if not msg_content or not msg_content.strip():
+        return {
+            "action": "ignore",
+            "score": 0.0,
+            "reason": "empty_content",
+            "message_id": msg_id,
+        }
     author = getattr(message, "author", None)
 
     if enforce_rate_limit and author is not None:
@@ -319,12 +330,21 @@ async def classify_and_moderate(
         await _flag_for_review(message, score)
 
         if db_session is not None:
-            hard_case = HardCase(
-                message_id=msg_id,
-                original_score=score,
-                status="pending",
+            existing_hc = db_session.scalar(
+                select(HardCase).where(
+                    HardCase.message_id == msg_id, HardCase.status == "pending"
+                )
             )
-            db_session.add(hard_case)
+            if existing_hc is not None:
+                existing_hc.original_score = score
+            else:
+                db_session.add(
+                    HardCase(
+                        message_id=msg_id,
+                        original_score=score,
+                        status="pending",
+                    )
+                )
 
             mod_action = ModerationAction(
                 message_id=msg_id,
