@@ -1,6 +1,8 @@
 import logging
 import os
+import re
 import time
+from pathlib import Path
 from typing import Optional, Tuple
 
 import torch
@@ -24,6 +26,7 @@ logger = logging.getLogger("inference.model_loader")
 
 DEFAULT_VI_MODEL = "thong7d/vihsd-xlmr-base-hate-speech"
 DEFAULT_EN_MODEL = "EIStakovskii/xlm_roberta_base_multilingual_toxicity_classifier_plus"
+FINETUNED_MODELS = Path("models/xlmr-finetuned")
 
 
 class ModelManager:
@@ -91,19 +94,17 @@ class ModelManager:
         else:
             try:
                 custom_path = os.getenv("MODEL_PATH")
-                if custom_path and os.path.exists(custom_path):
-                    self._vi_bundle = self._load_hf_classifier(custom_path)
+                local_path = Path(custom_path) if custom_path else FINETUNED_MODELS
+                if not custom_path and re.fullmatch(
+                    r"xlmr_[0-9]{8}_[0-9]{6}_[0-9]{6}", self.version_tag
+                ):
+                    local_path /= self.version_tag
+                if (local_path / "config.json").is_file():
+                    self._vi_bundle = self._load_hf_classifier(str(local_path))
                     self._en_bundle = self._vi_bundle
                     self.pipeline = "xlm_roberta_bilingual_real"
                     logger.info(
-                        f"Loaded local fine-tuned XLM-R model '{custom_path}' for {self.version_tag}"
-                    )
-                elif os.path.exists("models/xlmr-finetuned"):
-                    self._vi_bundle = self._load_hf_classifier("models/xlmr-finetuned")
-                    self._en_bundle = self._vi_bundle
-                    self.pipeline = "xlm_roberta_bilingual_real"
-                    logger.info(
-                        f"Loaded local fine-tuned XLM-R model 'models/xlmr-finetuned' for {self.version_tag}"
+                        f"Loaded local fine-tuned XLM-R model '{local_path}' for {self.version_tag}"
                     )
                 else:
                     vi_id = os.getenv("MODEL_PATH_VI", DEFAULT_VI_MODEL)
