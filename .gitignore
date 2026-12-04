@@ -13,6 +13,7 @@ venv/
 *.pt
 *.safetensors
 training/checkpoints/
+/models/
 
 # DB local dùng khi demo
 *.sqlite3

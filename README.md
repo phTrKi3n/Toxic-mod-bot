@@ -176,7 +176,7 @@ All commands work both as **Discord Slash Commands** (with ephemeral private rep
 | `/queue` | — | `mod` / `admin` | Lists pending borderline `HardCase` messages for the current server (sent privately via DM / ephemeral reply). |
 | `/resolve` | `<message_id> <delete\|keep\|restore\|approve\|reject>` | `mod` / `admin` | Deletes or restores a flagged message, records `ModerationAction`, labels `HardCase`, or approves/rejects an appeal. |
 | `/label` | `<hardcase_id> <toxic\|not_toxic>` | `labeler` / `mod` / `admin` | Assigns ground-truth labels to pending `HardCase` records for retraining. |
-| `/config` | `<threshold_low\|threshold_high> <0.0–1.0>` | `admin` / Server Owner | Updates per-server classification thresholds (`threshold_low < threshold_high`). |
+| `/config` | `<threshold_low\|threshold_high> <0–1>` | `admin` / Server Owner | Updates per-server thresholds. Both `0.8` and `0,8` work, and low must stay below high. |
 | `/appeal` | `<message_id> <reason>` | Message Author Only | Submits an appeal (`pending`) for one of your own moderated messages in the server. |
 
 ---
@@ -189,16 +189,24 @@ All commands work both as **Discord Slash Commands** (with ephemeral private rep
 python -m training.prepare_dataset
 ```
 
-2. Fine-tune `xlm-roberta-base` and register a new `model_version` (`is_current=True`) in PostgreSQL:
+2. Install the training dependencies with `pip install -r requirements.txt -r requirements-dev.txt`. Run training locally with `DATABASE_URL` set to the deployment database to register a model version:
 
 ```bash
 python -m training.finetune
 ```
 
-3. Hot-reload the live `inference_service` without restarting the container:
+   `/label` saves feedback for batch training. With [express permission from Discord](https://support-dev.discord.com/hc/en-us/articles/8563934450327-Discord-Developer-Policy) to train on the guild's messages, the operator can include its reviewed labels:
 
 ```bash
-curl -X POST http://localhost:8000/ops/reload
+python -m training.finetune --feedback-guild-id GUILD_ID --discord-training-approved
+```
+
+   Feedback is added to the training split only. The validation split comes from the bilingual CSV. Training with Discord feedback is opt-in.
+
+3. After training finishes, reload the service with `MOCK_MODEL=false`. Compose mounts the local `models/` directory into the inference container. Send the configured key if the deployment uses `OPS_API_KEY`:
+
+```bash
+curl -X POST -H "X-Ops-Api-Key: $OPS_API_KEY" http://localhost:8000/ops/reload
 ```
 
 ---

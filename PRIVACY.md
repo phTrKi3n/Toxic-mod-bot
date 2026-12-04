@@ -18,7 +18,7 @@ When the bot operates in a server where it has been authorized with `Message Con
 
 - **Real-Time Toxicity Classification**: Evaluate incoming Vietnamese and English messages against server-configured thresholds (`ignore`, `flag`, `delete`).
 - **Human-in-the-Loop Moderation & Appeals**: Allow server moderators to review borderline `HardCase` entries privately (`/queue`, `/resolve`, `/label`) and allow members to submit appeals (`/appeal`).
-- **Model Retraining (Self-Hosted Instances)**: When operated by a server administrator, corrected `HardCase` labels may be exported by that operator to fine-tune their own local model weights.
+- **Model Retraining (Self-Hosted Instances)**: An operator may opt in to local fine-tuning with reviewed `HardCase` labels from one guild after receiving [express permission from Discord](https://support-dev.discord.com/hc/en-us/articles/8563934450327-Discord-Developer-Policy) to train on that guild's messages.
 
 ## 3. Data Storage, Access Control & Sharing
 
