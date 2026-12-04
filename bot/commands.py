@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from datetime import datetime
+from decimal import Decimal
 from typing import TYPE_CHECKING
 
 import aiohttp
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 if TYPE_CHECKING:
@@ -37,11 +39,19 @@ _MAX_INT64 = (1 << 63) - 1
 
 
 def _parse_positive_id(raw: str) -> int | None:
-    try:
-        val = int(raw)
-    except (TypeError, ValueError):
+    if not re.fullmatch(r"[0-9]{1,19}", raw):
         return None
+    val = int(raw)
     return val if 1 <= val <= _MAX_INT64 else None
+
+
+def _discord_excerpt(text: str, limit: int) -> str:
+    text = text[:limit]
+    if discord is None:
+        return text
+    return discord.utils.escape_markdown(
+        discord.utils.escape_mentions(text), ignore_links=False
+    )[:limit]
 
 
 def has_role(message: discord.Message, allowed_roles: set[str]) -> bool:
@@ -116,7 +126,10 @@ async def _handle_appeal(message: discord.Message) -> None:
         await message.channel.send("message_id không hợp lệ.")
         return
 
-    reason = parts[2].strip()[:1000]
+    reason = parts[2].strip()
+    if not 1 <= len(reason) <= 1000 or "\x00" in reason:
+        await message.channel.send("Lý do phải có từ 1 đến 1000 ký tự hợp lệ.")
+        return
     database_url = os.getenv("DATABASE_URL")
     if not database_url:
         await message.channel.send("Lỗi cấu hình CSDL.")
@@ -231,9 +244,9 @@ async def _handle_queue(message: discord.Message) -> None:
                     f"**Danh sách hàng đợi HardCase (pending, tổng {len(hc_rows)}):**"
                 )
                 for hc, msg_row in hc_rows[:max_hc]:
-                    snippet = (msg_row.content or "").replace("\n", " ")[:60]
+                    snippet = _discord_excerpt(" ".join(msg_row.content.split()), 60)
                     lines.append(
-                        f"- ID: {hc.hardcase_id} | Message ID: {hc.message_id} | Score: {hc.original_score:.2f} | Nội dung: `{snippet}`"
+                        f"- ID: {hc.hardcase_id} | Message ID: {hc.message_id} | Score: {hc.original_score:.2f} | Nội dung: {snippet}"
                     )
                 if len(hc_rows) > max_hc:
                     lines.append(
@@ -244,10 +257,10 @@ async def _handle_queue(message: discord.Message) -> None:
                     f"**Danh sách khiếu nại Appeal (pending, tổng {len(appeal_rows)}):**"
                 )
                 for ap, msg_row in appeal_rows[:max_ap]:
-                    snippet = (msg_row.content or "").replace("\n", " ")[:60]
-                    reason = (ap.reason or "").replace("\n", " ")[:60]
+                    snippet = _discord_excerpt(" ".join(msg_row.content.split()), 60)
+                    reason = _discord_excerpt(" ".join(ap.reason.split()), 60)
                     lines.append(
-                        f"- Appeal #{ap.appeal_id} | Message ID: {ap.message_id} | Lý do: `{reason}` | Nội dung: `{snippet}`"
+                        f"- Appeal #{ap.appeal_id} | Message ID: {ap.message_id} | Lý do: {reason} | Nội dung: {snippet}"
                     )
                 if len(appeal_rows) > max_ap:
                     lines.append(
@@ -374,14 +387,16 @@ async def _repost_restored_message(
             if discord is not None and hasattr(discord, "Embed"):
                 embed = discord.Embed(
                     title="🔄 Tin nhắn đã được khôi phục sau khiếu nại",
-                    description=(target_msg.content or "")[:4000],
+                    description=_discord_excerpt(target_msg.content or "", 4000),
                     color=discord.Color.green(),
                 )
                 embed.set_footer(
                     text=f"Tác giả: {author_label} • Tin nhắn gốc #{target_msg.message_id}"
                 )
                 author_mention = (
-                    f"<@{author_user.discord_id}>" if author_user else author_label
+                    f"<@{author_user.discord_id}>"
+                    if author_user
+                    else _discord_excerpt(author_label, 100)
                 )
                 await send_fn(
                     content=f"Tin nhắn của {author_mention} đã được duyệt khôi phục:",
@@ -641,7 +656,8 @@ async def _handle_label(message: discord.Message) -> None:
             hc.status = "labeled"
             session.commit()
             await message.channel.send(
-                f"Đã gắn nhãn '{label_val}' cho HardCase #{hardcase_id}."
+                f"Đã gắn nhãn '{label_val}' cho HardCase #{hardcase_id}. "
+                "Phản hồi đã được lưu để fine-tune theo lô khi được cấp phép."
             )
     except Exception:
         logger.error("Command /label failed", exc_info=True)
@@ -663,21 +679,22 @@ async def _handle_config(message: discord.Message) -> None:
         return
 
     param_name = parts[1].lower()
-    try:
-        param_value = float(parts[2])
-    except ValueError:
-        await message.channel.send("Giá trị cấu hình phải là số thực.")
-        return
-
     if param_name not in ("threshold_low", "threshold_high"):
         await message.channel.send(
             "Chỉ hỗ trợ cấu hình: threshold_low hoặc threshold_high."
         )
         return
 
-    if not (0.0 <= param_value <= 1.0):
+    raw = parts[2].strip()
+    if len(raw) > 32 or not re.fullmatch(r"[0-9]+(?:[.,][0-9]+)?", raw):
+        await message.channel.send("Nhập ngưỡng dạng số thập phân, ví dụ 0.8 hoặc 0,8.")
+        return
+    decimal_value = Decimal(raw.replace(",", "."))
+
+    if not (0 <= decimal_value <= 1):
         await message.channel.send("Giá trị ngưỡng phải nằm trong khoảng 0.0 đến 1.0.")
         return
+    param_value = float(decimal_value)
 
     if not message.guild:
         await message.channel.send("Lệnh cấu hình chỉ dùng được trong server (guild).")
@@ -696,23 +713,25 @@ async def _handle_config(message: discord.Message) -> None:
                 await message.channel.send("Không thể khởi tạo cấu hình server.")
                 return
 
-            new_low = (
-                param_value if param_name == "threshold_low" else srv.threshold_low
+            valid_order = (
+                Server.threshold_high > param_value
+                if param_name == "threshold_low"
+                else Server.threshold_low < param_value
             )
-            new_high = (
-                param_value if param_name == "threshold_high" else srv.threshold_high
+            result = session.execute(
+                update(Server)
+                .where(Server.server_id == srv.server_id, valid_order)
+                .values({param_name: param_value})
             )
-            if new_low >= new_high:
+            if result.rowcount != 1:
                 await message.channel.send(
                     "Ngưỡng không hợp lệ: threshold_low phải nhỏ hơn threshold_high."
                 )
                 return
 
-            srv.threshold_low = new_low
-            srv.threshold_high = new_high
             session.commit()
             await message.channel.send(
-                f"Đã cập nhật {param_name} = {param_value:.2f} cho server."
+                f"Đã cập nhật {param_name} = {param_value} cho server."
             )
     except Exception:
         logger.error("Command /config failed", exc_info=True)

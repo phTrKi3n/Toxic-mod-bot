@@ -16,7 +16,9 @@ from db.session import init_db
 
 intents = discord.Intents.default()
 intents.message_content = True
-client = discord.Client(intents=intents)
+client = discord.Client(
+    intents=intents, allowed_mentions=discord.AllowedMentions.none()
+)
 tree = app_commands.CommandTree(client)
 
 
@@ -45,7 +47,9 @@ async def slash_queue(interaction: discord.Interaction) -> None:
     reason="Reason for appealing the moderation action",
 )
 async def slash_appeal(
-    interaction: discord.Interaction, message_id: str, reason: str
+    interaction: discord.Interaction,
+    message_id: str,
+    reason: app_commands.Range[str, 1, 1000],
 ) -> None:
     await commands.handle_slash_command(interaction, f"/appeal {message_id} {reason}")
 
@@ -88,19 +92,20 @@ async def slash_label(
 )
 @app_commands.describe(
     param="Threshold parameter to update",
-    value="Threshold float value between 0.0 and 1.0",
+    value="Decimal threshold between 0 and 1 (e.g. 0.8 or 0,8)",
 )
 async def slash_config(
     interaction: discord.Interaction,
     param: Literal["threshold_low", "threshold_high"],
-    value: float,
+    value: app_commands.Range[str, 1, 32],
 ) -> None:
     await commands.handle_slash_command(interaction, f"/config {param} {value}")
 
 
-async def _sync_guild_commands(guild: discord.Guild) -> None:
+async def _remove_legacy_guild_commands(guild: discord.Guild) -> None:
     try:
-        tree.copy_global_to(guild=guild)
+        # All commands in this app are global. Remove copies from older releases.
+        tree.clear_commands(guild=guild)
         await tree.sync(guild=guild)
     except Exception as err:
         print(f"Không thể đồng bộ slash commands cho guild {guild.id}: {err}")
@@ -109,17 +114,18 @@ async def _sync_guild_commands(guild: discord.Guild) -> None:
 @client.event
 async def on_ready() -> None:
     print(f"Đăng nhập thành công: {client.user}")
-    for guild in getattr(client, "guilds", ()):
-        await _sync_guild_commands(guild)
     try:
         await tree.sync()
     except Exception as err:
         print(f"Không thể đồng bộ global slash commands: {err}")
+        return
+    for guild in client.guilds:
+        await _remove_legacy_guild_commands(guild)
 
 
 @client.event
 async def on_guild_join(guild: discord.Guild) -> None:
-    await _sync_guild_commands(guild)
+    await _remove_legacy_guild_commands(guild)
 
 
 @client.event
